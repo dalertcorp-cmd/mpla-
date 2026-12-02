@@ -7,6 +7,7 @@ from datetime import date, timedelta
 import numpy as np
 import pandas as pd
 import streamlit as st
+from streamlit.errors import StreamlitSecretNotFoundError
 
 from components.charts import (
     empty_chart_message,
@@ -32,7 +33,7 @@ from data_loader import (
     load_benchmark_returns,
     load_fama_french_factors,
     make_mock_market_data,
-    parse_ticker_weights,
+    parse_holdings_table,
     portfolio_from_upload,
     load_ticker_portfolio,
 )
@@ -51,6 +52,8 @@ from market_universe import (
     load_latest_quotes,
     load_nasdaq_universe,
     load_sp500_universe,
+    load_trading212_etfs,
+    trading212_to_yahoo_symbol,
 )
 
 
@@ -60,6 +63,11 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
+
+if "pending_portfolio_holdings" in st.session_state:
+    st.session_state["portfolio_holdings_editor"] = st.session_state.pop(
+        "pending_portfolio_holdings"
+    )
 
 st.markdown(
     f"""
@@ -88,23 +96,126 @@ def _format_r2(value: float) -> str:
     return f"{value:.3f}" if pd.notna(value) else "N/A"
 
 
+def _trading212_credentials() -> tuple[str, str] | None:
+    try:
+        settings = st.secrets.get("trading212", {})
+    except StreamlitSecretNotFoundError:
+        return None
+    api_key = str(settings.get("api_key", "")).strip()
+    api_secret = str(settings.get("api_secret", "")).strip()
+    return (api_key, api_secret) if api_key and api_secret else None
+
+
 def _load_inputs(window: int):
     today = date.today()
     start_default = today - timedelta(days=365 * 5)
     with st.sidebar:
         st.markdown("## Data & Model")
         upload = st.file_uploader("Portfolio CSV / Excel", type=["csv", "xlsx", "xls"])
-        holdings_text = st.text_area(
-            "Or enter ticker weights",
-            placeholder="AAPL:0.60, MSFT:0.40",
-            help="Weights are applied as entered and are not automatically normalized.",
+        empty_holdings = pd.DataFrame(
+            {
+                "Ticker": pd.Series(dtype="string"),
+                "Weight": pd.Series(dtype="float64"),
+            }
         )
-        benchmark = st.text_input("Benchmark ticker", DEFAULT_BENCHMARK).strip().upper()
+        holdings_default = st.session_state.get("portfolio_holdings_editor", empty_holdings)
+        holdings = st.data_editor(
+            holdings_default,
+            key="portfolio_holdings_editor",
+            num_rows="dynamic",
+            hide_index=True,
+            use_container_width=True,
+            column_config={
+                "Ticker": st.column_config.TextColumn("Ticker", required=True),
+                "Weight": st.column_config.NumberColumn(
+                    "Weight",
+                    required=True,
+                    step=0.01,
+                    format="%.4f",
+                ),
+            },
+        )
+        st.caption(
+            "Enter Yahoo Finance tickers and decimal weights (0.25 = 25%). "
+            "Weights are used as entered, without normalization. A non-empty holdings "
+            "table takes precedence over an uploaded portfolio."
+        )
+
+        with st.expander("Trading 212 ETF benchmark list"):
+            credentials = _trading212_credentials()
+            if credentials is None:
+                st.info(
+                    "Add API credentials with metadata permission in Streamlit secrets "
+                    "to load ETFs available to your Trading 212 account."
+                )
+            elif st.button("Load Trading 212 ETF list", key="load_t212_etfs"):
+                try:
+                    with st.spinner("Loading Trading 212 ETF instruments..."):
+                        st.session_state["trading212_etfs"] = load_trading212_etfs(*credentials)
+                except UniverseLoadError as exc:
+                    st.error(str(exc))
+            st.caption(
+                "Trading 212's official catalog requires an Invest/Stocks ISA API key "
+                "with metadata scope. Prices and returns are still fetched from Yahoo Finance."
+            )
+
+        trading212_etfs = st.session_state.get("trading212_etfs")
+        benchmark_source = st.selectbox(
+            "Benchmark source",
+            ("Custom Yahoo Finance ticker", "Trading 212 ETF"),
+        )
+        if benchmark_source == "Trading 212 ETF" and trading212_etfs is not None:
+            etf_options = {
+                f"{row.Name} · {row.Currency} · {row['Trading 212 ticker']}": row[
+                    "Trading 212 ticker"
+                ]
+                for _, row in trading212_etfs.iterrows()
+            }
+            selected_t212_ticker = st.selectbox(
+                "Available Trading 212 ETF",
+                options=list(etf_options),
+            )
+            selected_t212_instrument = trading212_etfs.loc[
+                trading212_etfs["Trading 212 ticker"].eq(etf_options[selected_t212_ticker])
+            ].iloc[0]
+            yahoo_suggestion = trading212_to_yahoo_symbol(etf_options[selected_t212_ticker])
+            isin_value = selected_t212_instrument["ISIN"]
+            isin_display = (
+                str(isin_value)
+                if pd.notna(isin_value) and str(isin_value).strip()
+                else "not supplied"
+            )
+            benchmark = st.text_input(
+                "Yahoo Finance ticker for selected ETF",
+                value=yahoo_suggestion,
+                key=f"t212_yahoo_symbol_{etf_options[selected_t212_ticker]}",
+            ).strip().upper()
+            st.caption(
+                f"Trading 212 ID: {selected_t212_instrument['Trading 212 ticker']} · "
+                f"ISIN: {isin_display}. "
+                "Verify the Yahoo ticker before analysis."
+            )
+        elif benchmark_source == "Trading 212 ETF":
+            st.warning("Load the Trading 212 ETF list above; SPY is used until one is selected.")
+            benchmark = DEFAULT_BENCHMARK
+        else:
+            benchmark = st.text_input(
+                "Benchmark ticker (Yahoo Finance)",
+                DEFAULT_BENCHMARK,
+                key="custom_benchmark_ticker",
+            ).strip().upper()
+
         use_hac = st.checkbox("Newey-West HAC standard errors", value=False)
         hac_lags = st.number_input("HAC max lags", min_value=0, max_value=60, value=5, disabled=not use_hac)
         st.caption("Return uploads should contain decimal daily returns (e.g. 0.01 = 1%).")
 
-    source_is_mock = upload is None and not holdings_text.strip()
+    try:
+        holdings_weights = parse_holdings_table(holdings)
+    except DataLoadError as exc:
+        st.sidebar.error(str(exc))
+        st.stop()
+
+    source_is_mock = upload is None and not holdings_weights
     if source_is_mock:
         portfolio, benchmark_returns, factors = _default_mock_data()
         return portfolio, benchmark_returns, factors, benchmark, window, RegressionOptions(
@@ -112,13 +223,14 @@ def _load_inputs(window: int):
         ), True, True
 
     try:
-        if upload is not None:
-            portfolio = portfolio_from_upload(upload, start_default.isoformat(), (today + timedelta(days=1)).isoformat())
-        else:
-            weights = parse_ticker_weights(holdings_text)
+        if holdings_weights:
             portfolio = load_ticker_portfolio(
-                weights, start_default.isoformat(), (today + timedelta(days=1)).isoformat()
+                holdings_weights,
+                start_default.isoformat(),
+                (today + timedelta(days=1)).isoformat(),
             )
+        elif upload is not None:
+            portfolio = portfolio_from_upload(upload, start_default.isoformat(), (today + timedelta(days=1)).isoformat())
         portfolio = pd.to_numeric(portfolio, errors="coerce").dropna().sort_index()
         if portfolio.empty:
             raise DataLoadError("No valid daily portfolio returns were found.")
@@ -447,7 +559,31 @@ if listing_data is not None:
         key=f"market_selection_{universe_choice}",
     )
     selected_tickers = tuple(options[label] for label in selected_labels)
-    quote_col, info_col = st.columns([1, 5])
+    portfolio_col, quote_col, info_col = st.columns([1.5, 1, 3])
+    with portfolio_col:
+        add_to_portfolio = st.button(
+            "Add to portfolio",
+            disabled=not selected_tickers,
+            help="Adds selected symbols and resets all current holdings to equal weights. Edit weights in the sidebar.",
+        )
+    if add_to_portfolio:
+        current_holdings = st.session_state.get("portfolio_holdings_editor")
+        existing_symbols = []
+        if isinstance(current_holdings, pd.DataFrame) and "Ticker" in current_holdings:
+            existing_symbols = [
+                str(ticker).strip().upper()
+                for ticker in current_holdings["Ticker"]
+                if pd.notna(ticker) and str(ticker).strip()
+            ]
+        combined_symbols = list(dict.fromkeys(existing_symbols + list(selected_tickers)))
+        equal_weight = 1.0 / len(combined_symbols)
+        st.session_state["pending_portfolio_holdings"] = pd.DataFrame(
+            {
+                "Ticker": combined_symbols,
+                "Weight": [equal_weight] * len(combined_symbols),
+            }
+        )
+        st.rerun()
     with quote_col:
         fetch_quotes_clicked = st.button(
             "Fetch latest prices",
