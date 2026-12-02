@@ -28,22 +28,23 @@ pandas_datareader. Factor data is cached locally by Streamlit. Factor loadings
 are calculated only when factor data is available; core portfolio and CAPM
 analytics remain separate.
 
-The sidebar supports an editable ticker/weight text list, one `TICKER:weight`
-per line (for example `AAPL:0.25`). Add tickers manually or
-select them in the market explorer and choose **Add to portfolio**; this adds
-the selected names and sets the full holdings table to equal weights, which you
-can then edit. A populated holdings list takes precedence over an uploaded
-portfolio file.
+Choose the **Portfolio source** in the sidebar. For a Trading 212 portfolio,
+load its instrument catalog, choose **Trading 212 basket**, search for stock or
+ETF names, and add instruments one at a time. Each holding has an editable Yahoo
+Finance symbol and weight; new additions start with equal weights. This basket
+is the variable-weight portfolio input to the analytics. Alternatively use
+**Manual Yahoo tickers** (one `TICKER:weight` per line) or upload a return/value
+file. The selected source determines which input is used.
 
 ## Trading 212 instrument picker
 
 The official Trading 212 instrument endpoint requires API credentials and
 metadata scope, and is only available for Invest/Stocks ISA accounts. The
 dashboard uses it to list stocks and ETFs available to the authenticated
-account. Search and select multiple instruments in the sidebar, then add them
-to the portfolio holdings list. The generated list uses equal weights as a
-starting point; edit the tickers/weights before analysis. Trading 212 instrument
-IDs do not always map directly to Yahoo symbols, so verify generated symbols.
+account. Search and add one or more instruments in the sidebar's Trading 212
+basket builder. Each instrument has its own editable weight and Yahoo ticker
+mapping. Trading 212 instrument IDs do not always map directly to Yahoo symbols,
+so verify the suggested symbols.
 Yahoo Finance supplies historical prices for portfolio analytics. The documented
 Trading 212 public API does not expose a general historical-price/candle
 endpoint; current prices are available in its positions response for positions
