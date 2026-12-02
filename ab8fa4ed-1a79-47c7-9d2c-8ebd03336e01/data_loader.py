@@ -63,6 +63,35 @@ def parse_ticker_weights(text: str) -> dict[str, float]:
     return weights
 
 
+def parse_holdings_table(holdings: pd.DataFrame) -> dict[str, float]:
+    """Validate editable Ticker/Weight rows and combine repeated symbols."""
+    required = {"Ticker", "Weight"}
+    if not required.issubset(holdings.columns):
+        raise DataLoadError("Portfolio holdings table needs Ticker and Weight columns.")
+    weights: dict[str, float] = {}
+    for row_number, row in enumerate(holdings.loc[:, ["Ticker", "Weight"]].itertuples(index=False), 1):
+        raw_ticker, raw_weight = row
+        ticker_is_blank = pd.isna(raw_ticker) or not str(raw_ticker).strip()
+        weight_is_blank = pd.isna(raw_weight) or str(raw_weight).strip() == ""
+        if ticker_is_blank and weight_is_blank:
+            continue
+        if ticker_is_blank or weight_is_blank:
+            raise DataLoadError(
+                f"Holdings row {row_number} needs both a ticker and a weight."
+            )
+        ticker = str(raw_ticker).strip().upper()
+        try:
+            weight = float(raw_weight)
+        except (TypeError, ValueError) as exc:
+            raise DataLoadError(f"Weight for {ticker} must be a number.") from exc
+        if not np.isfinite(weight):
+            raise DataLoadError(f"Weight for {ticker} must be finite.")
+        weights[ticker] = weights.get(ticker, 0.0) + weight
+    if weights and all(weight == 0 for weight in weights.values()):
+        raise DataLoadError("At least one portfolio weight must be non-zero.")
+    return weights
+
+
 def _read_uploaded_file(uploaded_file) -> pd.DataFrame:
     name = uploaded_file.name.lower()
     payload = uploaded_file.getvalue()
