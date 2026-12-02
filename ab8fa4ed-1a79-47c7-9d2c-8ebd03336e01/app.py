@@ -33,9 +33,9 @@ from data_loader import (
     load_benchmark_returns,
     load_fama_french_factors,
     make_mock_market_data,
-    parse_holdings_table,
     portfolio_from_upload,
     load_ticker_portfolio,
+    parse_ticker_weights,
 )
 from metrics_engine import (
     drawdown_series,
@@ -64,10 +64,11 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-if "pending_portfolio_holdings_text" in st.session_state:
-    st.session_state["portfolio_holdings_text"] = st.session_state.pop(
-        "pending_portfolio_holdings_text"
+if "pending_manual_portfolio_holdings" in st.session_state:
+    st.session_state["manual_portfolio_holdings"] = st.session_state.pop(
+        "pending_manual_portfolio_holdings"
     )
+    st.session_state["portfolio_source"] = "Manual Yahoo tickers"
 
 st.markdown(
     f"""
@@ -109,18 +110,38 @@ def _trading212_credentials() -> tuple[str, str] | None:
 def _load_inputs(window: int):
     today = date.today()
     start_default = today - timedelta(days=365 * 5)
+
+    pending_remove = st.session_state.pop("pending_t212_remove", None)
+    if pending_remove:
+        selected_codes = st.session_state.get("portfolio_t212_codes", [])
+        if pending_remove in selected_codes:
+            selected_codes.remove(pending_remove)
+            st.session_state["portfolio_t212_codes"] = selected_codes
+            weight_key = f"portfolio_t212_weight_{pending_remove}"
+            old_weight = st.session_state.pop(weight_key, 0.0)
+            remaining_weights = [
+                float(st.session_state.get(f"portfolio_t212_weight_{code}", 0.0))
+                for code in selected_codes
+            ]
+            total_remaining = sum(remaining_weights)
+            if total_remaining and old_weight:
+                for code in selected_codes:
+                    key = f"portfolio_t212_weight_{code}"
+                    st.session_state[key] = (
+                        float(st.session_state.get(key, 0.0)) / total_remaining
+                    )
+
     with st.sidebar:
         st.markdown("## Data & Model")
-        upload = st.file_uploader("Portfolio CSV / Excel", type=["csv", "xlsx", "xls"])
-        holdings_text = st.text_area(
-            "Portfolio holdings (one TICKER:weight per line)",
-            key="portfolio_holdings_text",
-            placeholder="AAPL:0.25\nMSFT:0.25\nASML.AS:0.50",
-            help="Weights are decimal values, applied as entered and not automatically normalized.",
-        )
-        st.caption(
-            "Edit this text to add, remove, or rebalance positions. A non-empty "
-            "holdings list takes precedence over an uploaded portfolio."
+        portfolio_source = st.radio(
+            "Portfolio source",
+            (
+                "Demo data",
+                "Trading 212 basket",
+                "Manual Yahoo tickers",
+                "Uploaded returns",
+            ),
+            key="portfolio_source",
         )
 
         with st.expander("Trading 212 stocks & ETFs"):
@@ -139,22 +160,26 @@ def _load_inputs(window: int):
                 except UniverseLoadError as exc:
                     st.error(str(exc))
             st.caption(
-                "The Trading 212 catalog provides account-accessible instrument IDs. "
-                "Yahoo Finance supplies historical prices for portfolio analysis."
+                "Select account-accessible instruments below. Historical portfolio "
+                "returns are downloaded from Yahoo Finance; verify ticker mappings."
             )
 
-            t212_instruments = st.session_state.get("trading212_instruments")
-            if t212_instruments is not None:
-                portfolio_instruments = t212_instruments.loc[
-                    t212_instruments["Type"].astype(str).str.upper().isin(
-                        {"STOCK", "ETF"}
-                    )
-                ]
+        t212_instruments = st.session_state.get("trading212_instruments")
+        benchmark_source = st.selectbox(
+            "Benchmark source",
+            ("Any Yahoo Finance ticker", "Trading 212 ETF"),
+            key="benchmark_source",
+        )
+        benchmark = DEFAULT_BENCHMARK
+        if benchmark_source == "Trading 212 ETF":
+            if t212_instruments is None:
+                st.warning("Load Trading 212 instruments above to choose an ETF benchmark.")
+            else:
                 etfs = t212_instruments.loc[
                     t212_instruments["Type"].astype(str).str.upper().eq("ETF")
                 ]
                 if etfs.empty:
-                    st.warning("No ETFs were returned in the available instrument catalog.")
+                    st.warning("No ETFs were returned in the Trading 212 catalog.")
                 else:
                     benchmark_options = {
                         f"{row['Name']} · {row['Currency']} · {row['Trading 212 ticker']}":
@@ -162,29 +187,42 @@ def _load_inputs(window: int):
                         for _, row in etfs.iterrows()
                     }
                     selected_etf_label = st.selectbox(
-                        "ETF benchmark",
+                        "Select benchmark ETF",
                         options=list(benchmark_options),
                         key="t212_benchmark_etf",
                     )
                     selected_etf_code = benchmark_options[selected_etf_label]
-                    suggested_symbol = trading212_to_yahoo_symbol(selected_etf_code)
                     benchmark = st.text_input(
-                        "Yahoo symbol for benchmark (verify)",
-                        value=suggested_symbol,
-                        key=f"t212_yahoo_symbol_{selected_etf_code}",
+                        "Yahoo symbol for selected benchmark",
+                        value=trading212_to_yahoo_symbol(selected_etf_code),
+                        key=f"t212_benchmark_yahoo_{selected_etf_code}",
+                        help="Trading 212 and Yahoo symbols can differ. Check the symbol before use.",
                     ).strip().upper()
-                    st.session_state["selected_t212_benchmark"] = benchmark or DEFAULT_BENCHMARK
+        else:
+            benchmark = st.text_input(
+                "Benchmark ticker",
+                DEFAULT_BENCHMARK,
+                key="custom_benchmark_ticker",
+                help="Enter any Yahoo Finance ticker, including an ETF ticker.",
+            ).strip().upper()
 
+        portfolio_weights: dict[str, float] = {}
+        upload = None
+        if portfolio_source == "Trading 212 basket":
+            if t212_instruments is None:
+                st.warning("Load the Trading 212 instrument catalog above first.")
+            else:
+                available = t212_instruments.loc[
+                    t212_instruments["Type"].astype(str).str.upper().isin({"STOCK", "ETF"})
+                ]
                 search = st.text_input(
-                    "Filter instruments by name or ticker",
-                    key="t212_portfolio_search",
+                    "Find Trading 212 stock or ETF",
+                    key="t212_basket_search",
                 ).strip()
-                searchable = portfolio_instruments.assign(
-                    _search=portfolio_instruments["Trading 212 ticker"].astype(str)
+                searchable = available.assign(
+                    _search=available["Trading 212 ticker"].astype(str)
                     + " "
-                    + portfolio_instruments["Name"].astype(str)
-                    + " "
-                    + portfolio_instruments["Type"].astype(str)
+                    + available["Name"].astype(str)
                 )
                 if search:
                     searchable = searchable.loc[
@@ -192,87 +230,119 @@ def _load_inputs(window: int):
                             search, case=False, na=False, regex=False
                         )
                     ]
-                visible_instruments = searchable.head(300)
-                st.caption(
-                    f"Showing {len(visible_instruments):,} of {len(searchable):,} matches."
-                )
-                t212_options = {
+                choices = searchable.head(300)
+                instrument_options = {
                     f"{row['Name']} · {row['Type']} · {row['Trading 212 ticker']}":
                     row["Trading 212 ticker"]
-                    for _, row in visible_instruments.iterrows()
+                    for _, row in choices.iterrows()
                 }
-                selected_t212_labels = st.multiselect(
-                    "Select stocks and ETFs for portfolio",
-                    options=list(t212_options),
-                    key="selected_t212_portfolio_instruments",
-                    max_selections=MAX_QUOTE_TICKERS,
-                )
-                if st.button(
-                    "Add selected instruments to portfolio",
-                    disabled=not selected_t212_labels,
-                    key="add_t212_to_portfolio",
-                ):
-                    try:
-                        existing_weights = (
-                            parse_ticker_weights(
-                                st.session_state.get("portfolio_holdings_text", "")
-                            )
-                            if st.session_state.get("portfolio_holdings_text", "").strip()
-                            else {}
-                        )
-                    except DataLoadError as exc:
-                        st.error(str(exc))
-                        st.stop()
-                    yahoo_symbols = [
-                        trading212_to_yahoo_symbol(t212_options[label])
-                        for label in selected_t212_labels
-                    ]
-                    combined_symbols = list(
-                        dict.fromkeys(list(existing_weights) + yahoo_symbols)
+                if instrument_options:
+                    selected_instrument_label = st.selectbox(
+                        "Instrument to add",
+                        options=list(instrument_options),
+                        key="t212_instrument_to_add",
                     )
-                    equal_weight = 1.0 / len(combined_symbols)
-                    st.session_state["pending_portfolio_holdings_text"] = "\n".join(
-                        f"{symbol}:{equal_weight:.8f}" for symbol in combined_symbols
-                    )
-                    st.rerun()
+                    if st.button("Add instrument", key="add_t212_instrument"):
+                        selected_codes = st.session_state.get("portfolio_t212_codes", [])
+                        new_code = instrument_options[selected_instrument_label]
+                        if new_code not in selected_codes:
+                            selected_codes.append(new_code)
+                            st.session_state["portfolio_t212_codes"] = selected_codes
+                            equal_weight = 1.0 / len(selected_codes)
+                            for code in selected_codes:
+                                st.session_state[f"portfolio_t212_weight_{code}"] = equal_weight
+                                symbol_key = f"portfolio_t212_yahoo_{code}"
+                                if symbol_key not in st.session_state:
+                                    st.session_state[symbol_key] = trading212_to_yahoo_symbol(code)
+                            st.rerun()
+                else:
+                    st.info("No instruments match this search.")
 
-        benchmark_source = st.selectbox(
-            "Benchmark source",
-            ("Custom Yahoo Finance ticker", "Trading 212 ETF"),
-        )
-        if benchmark_source == "Trading 212 ETF":
-            benchmark = st.session_state.get("selected_t212_benchmark", DEFAULT_BENCHMARK)
-            st.caption("Select an ETF above; the app uses its editable Yahoo symbol for history.")
-        else:
-            benchmark = st.text_input(
-                "Benchmark ticker (Yahoo Finance)",
-                DEFAULT_BENCHMARK,
-                key="custom_benchmark_ticker",
-            ).strip().upper()
+                selected_codes = st.session_state.get("portfolio_t212_codes", [])
+                if not selected_codes:
+                    st.info("Add at least one instrument to create your portfolio.")
+                else:
+                    st.markdown("**Portfolio holdings and weights**")
+                for code in selected_codes:
+                    instrument = t212_instruments.loc[
+                        t212_instruments["Trading 212 ticker"].eq(code)
+                    ]
+                    name = instrument.iloc[0]["Name"] if not instrument.empty else code
+                    st.caption(f"{name} · {code}")
+                    symbol_key = f"portfolio_t212_yahoo_{code}"
+                    weight_key = f"portfolio_t212_weight_{code}"
+                    st.session_state.setdefault(
+                        symbol_key, trading212_to_yahoo_symbol(code)
+                    )
+                    st.session_state.setdefault(weight_key, 1.0 / len(selected_codes))
+                    ticker_symbol = st.text_input(
+                        f"Yahoo ticker for {name}",
+                        key=symbol_key,
+                        help="Verify this mapping; this symbol is used for historical market data.",
+                    ).strip().upper()
+                    weight = st.number_input(
+                        f"Weight for {name}",
+                        min_value=-2.0,
+                        max_value=2.0,
+                        step=0.01,
+                        format="%.4f",
+                        key=weight_key,
+                    )
+                    if ticker_symbol:
+                        portfolio_weights[ticker_symbol] = (
+                            portfolio_weights.get(ticker_symbol, 0.0) + float(weight)
+                        )
+                    if st.button(f"Remove {name}", key=f"remove_t212_{code}"):
+                        st.session_state["pending_t212_remove"] = code
+                        st.rerun()
+                if portfolio_weights:
+                    st.caption(f"Total portfolio weight: {sum(portfolio_weights.values()):.2%}")
+        elif portfolio_source == "Manual Yahoo tickers":
+            holdings_text = st.text_area(
+                "Ticker and weight (one TICKER:weight per line)",
+                key="manual_portfolio_holdings",
+                placeholder="AAPL:0.50\nMSFT:0.50",
+            )
+            try:
+                portfolio_weights = (
+                    parse_ticker_weights(holdings_text) if holdings_text.strip() else {}
+                )
+            except DataLoadError as exc:
+                st.error(str(exc))
+        elif portfolio_source == "Uploaded returns":
+            upload = st.file_uploader(
+                "Portfolio CSV / Excel",
+                type=["csv", "xlsx", "xls"],
+                key="portfolio_returns_upload",
+            )
+            if upload is None:
+                st.info("Upload a portfolio return or value file to continue.")
 
         use_hac = st.checkbox("Newey-West HAC standard errors", value=False)
         hac_lags = st.number_input("HAC max lags", min_value=0, max_value=60, value=5, disabled=not use_hac)
         st.caption("Return uploads should contain decimal daily returns (e.g. 0.01 = 1%).")
 
-    try:
-        holdings_weights = (
-            parse_ticker_weights(holdings_text) if holdings_text.strip() else {}
-        )
-    except DataLoadError as exc:
-        st.sidebar.error(str(exc))
-        st.stop()
-
-    source_is_mock = upload is None and not holdings_weights
-    if source_is_mock:
+    if portfolio_source == "Demo data":
         portfolio, benchmark_returns, factors = _default_mock_data()
         return portfolio, benchmark_returns, factors, benchmark, window, RegressionOptions(
             use_hac=use_hac, hac_maxlags=int(hac_lags)
         ), True, True
+    if portfolio_source == "Uploaded returns" and upload is None:
+        st.stop()
+    if portfolio_source == "Trading 212 basket" and not portfolio_weights:
+        st.sidebar.error("Add at least one Trading 212 stock or ETF to your portfolio.")
+        st.stop()
+    if portfolio_source == "Manual Yahoo tickers" and not portfolio_weights:
+        st.sidebar.error("Enter at least one ticker and weight.")
+        st.stop()
+    if portfolio_weights and not any(weight != 0 for weight in portfolio_weights.values()):
+        st.sidebar.error("At least one portfolio weight must be non-zero.")
+        st.stop()
 
     try:
-        if holdings_weights:
+        if portfolio_weights:
             portfolio = load_ticker_portfolio(
-                holdings_weights,
+                portfolio_weights,
                 start_default.isoformat(),
                 (today + timedelta(days=1)).isoformat(),
             )
@@ -616,8 +686,8 @@ if listing_data is not None:
     if add_to_portfolio:
         try:
             current_weights = (
-                parse_ticker_weights(st.session_state.get("portfolio_holdings_text", ""))
-                if st.session_state.get("portfolio_holdings_text", "").strip()
+                parse_ticker_weights(st.session_state.get("manual_portfolio_holdings", ""))
+                if st.session_state.get("manual_portfolio_holdings", "").strip()
                 else {}
             )
         except DataLoadError as exc:
@@ -625,7 +695,7 @@ if listing_data is not None:
             st.stop()
         combined_symbols = list(dict.fromkeys(list(current_weights) + list(selected_tickers)))
         equal_weight = 1.0 / len(combined_symbols)
-        st.session_state["pending_portfolio_holdings_text"] = "\n".join(
+        st.session_state["pending_manual_portfolio_holdings"] = "\n".join(
             f"{ticker}:{equal_weight:.8f}" for ticker in combined_symbols
         )
         st.rerun()
