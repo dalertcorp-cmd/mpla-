@@ -28,6 +28,50 @@ pandas_datareader. Factor data is cached locally by Streamlit. Factor loadings
 are calculated only when factor data is available; core portfolio and CAPM
 analytics remain separate.
 
+The sidebar supports an editable ticker/weight table. Add tickers manually or
+select them in the market explorer and choose **Add to portfolio**; this adds
+the selected names and sets the full holdings table to equal weights, which you
+can then edit. A populated holdings table takes precedence over an uploaded
+portfolio file.
+
+## Trading 212 ETF benchmark list
+
+The official Trading 212 instrument endpoint requires API credentials and
+metadata scope, and is only available for Invest/Stocks ISA accounts. The
+dashboard uses it to list ETFs available to the authenticated account; price
+history and regressions are still retrieved from Yahoo Finance. Trading 212's
+instrument IDs do not always match Yahoo symbols, so the benchmark ticker is
+editable and should be checked before use.
+
+In Streamlit Community Cloud, add credentials under **App settings → Secrets**.
+For local use, create `.streamlit/secrets.toml` (ignored by Git) with:
+
+```toml
+[trading212]
+api_key = "YOUR_API_KEY"
+api_secret = "YOUR_API_SECRET"
+```
+
+Never commit API credentials. Trading 212 documents the instruments endpoint
+and its metadata permission/rate limit at
+https://docs.trading212.com/api/instruments/instruments.md.
+
+## Live market explorer
+
+The app also loads the public S&P 500 constituent table and Nasdaq Trader's
+Nasdaq-listed symbol directory. Search the loaded directory, select up to 50
+tickers, and request their latest available daily Yahoo Finance prices. Yahoo's
+free data may be delayed or rate-limited; it is not an exchange-grade real-time
+feed.
+
+There is no single stable, free, licensed directory for every European exchange.
+For European listings, upload a CSV or Excel file with a `Ticker` (or `Symbol`)
+column and optional `Company` and `Exchange` columns. Tickers must use Yahoo
+Finance suffixes, such as `ASML.AS`, `SAP.DE`, or `SHEL.L`. The in-app sample
+download only illustrates the format; it is not a complete exchange directory.
+The broad Nasdaq universe is fetched as a directory, but prices are intentionally
+requested for selected symbols in small batches to reduce provider throttling.
+
 ## Extension points
 
 - `data_loader.py`: add custom price, factor CSV, or institutional data providers.
