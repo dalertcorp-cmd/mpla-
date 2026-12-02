@@ -18,6 +18,9 @@ from config import CACHE_TTL_SECONDS
 
 NASDAQ_DIRECTORY_URL = "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt"
 SP500_DIRECTORY_URL = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
+TRADING212_INSTRUMENTS_URL = (
+    "https://live.trading212.com/api/v0/equity/metadata/instruments"
+)
 MAX_QUOTE_TICKERS = 50
 
 EUROPE_SAMPLE = pd.DataFrame(
@@ -42,6 +45,90 @@ EUROPE_SAMPLE = pd.DataFrame(
 
 class UniverseLoadError(ValueError):
     """Raised when a market listing directory cannot be loaded or normalized."""
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def load_trading212_etfs(api_key: str, api_secret: str) -> pd.DataFrame:
+    """Fetch the authenticated Trading 212 instrument catalog and keep ETFs only.
+
+    The official endpoint requires metadata scope and is rate-limited to one
+    request every 50 seconds. Cache results for ten minutes as recommended by
+    the provider's data refresh interval.
+    """
+    try:
+        response = requests.get(
+            TRADING212_INSTRUMENTS_URL,
+            auth=(api_key, api_secret),
+            timeout=25,
+        )
+    except requests.RequestException as exc:
+        raise UniverseLoadError(f"Trading 212 instrument request failed: {exc}") from exc
+    if response.status_code == 401:
+        raise UniverseLoadError("Trading 212 rejected the API credentials (HTTP 401).")
+    if response.status_code == 403:
+        raise UniverseLoadError(
+            "Trading 212 denied access. Enable the metadata scope for this API key."
+        )
+    if response.status_code == 429:
+        raise UniverseLoadError(
+            "Trading 212 rate limit reached. The instruments endpoint allows one request per 50 seconds."
+        )
+    try:
+        response.raise_for_status()
+        payload = response.json()
+    except (requests.RequestException, ValueError) as exc:
+        raise UniverseLoadError(f"Could not read Trading 212 instruments: {exc}") from exc
+    if not isinstance(payload, list):
+        raise UniverseLoadError("Trading 212 returned an unexpected instruments response.")
+    instruments = pd.DataFrame(payload)
+    required = {"ticker", "name", "type"}
+    if not required.issubset(instruments.columns):
+        raise UniverseLoadError("Trading 212 instrument response is missing expected fields.")
+    etfs = instruments.loc[
+        instruments["type"].astype(str).str.upper().eq("ETF")
+    ].copy()
+    if etfs.empty:
+        raise UniverseLoadError("The Trading 212 account returned no accessible ETFs.")
+    for column in ("shortName", "isin", "currencyCode"):
+        if column not in etfs:
+            etfs[column] = ""
+    result = etfs.loc[
+        :, ["ticker", "name", "shortName", "isin", "currencyCode"]
+    ].rename(
+        columns={
+            "ticker": "Trading 212 ticker",
+            "name": "Name",
+            "shortName": "Short name",
+            "isin": "ISIN",
+            "currencyCode": "Currency",
+        }
+    )
+    return result.drop_duplicates("Trading 212 ticker").sort_values("Name").reset_index(drop=True)
+
+
+def trading212_to_yahoo_symbol(ticker: str) -> str:
+    """Guess a Yahoo symbol from a Trading 212 code; always allow user override."""
+    parts = ticker.strip().upper().split("_")
+    if len(parts) < 3:
+        return ticker.strip().upper()
+    base = "_".join(parts[:-2])
+    region = parts[-2]
+    yahoo_suffixes = {
+        "GB": ".L",
+        "DE": ".DE",
+        "FR": ".PA",
+        "NL": ".AS",
+        "CH": ".SW",
+        "IT": ".MI",
+        "ES": ".MC",
+        "SE": ".ST",
+        "DK": ".CO",
+        "NO": ".OL",
+        "FI": ".HE",
+        "BE": ".BR",
+        "AT": ".VI",
+    }
+    return f"{base}{yahoo_suffixes.get(region, '')}"
 
 
 def _http_get(url: str) -> str:
