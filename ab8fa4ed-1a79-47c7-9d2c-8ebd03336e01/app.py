@@ -43,6 +43,15 @@ from metrics_engine import (
     rolling_factor_betas,
     rolling_sharpe,
 )
+from market_universe import (
+    EUROPE_SAMPLE,
+    MAX_QUOTE_TICKERS,
+    UniverseLoadError,
+    load_europe_universe,
+    load_latest_quotes,
+    load_nasdaq_universe,
+    load_sp500_universe,
+)
 
 
 st.set_page_config(
@@ -341,3 +350,158 @@ st.caption(
     "Extend the metrics/plugin boundary for VaR/CVaR, Monte Carlo simulation, "
     "regime detection, or additional factor models."
 )
+
+st.divider()
+st.markdown("## Live Market Explorer")
+st.caption(
+    "Browse S&P 500, Nasdaq-listed companies, or a European ticker directory, then "
+    f"request the latest available Yahoo Finance daily prices for up to {MAX_QUOTE_TICKERS} selected tickers. "
+    "Yahoo data can be delayed, rate-limited, or unavailable; this is not a guaranteed real-time feed."
+)
+
+universe_choice = st.selectbox(
+    "Listing universe",
+    (
+        "S&P 500",
+        "Nasdaq-listed companies",
+        "S&P 500 + Nasdaq-listed companies",
+        "European listings (upload CSV/Excel)",
+    ),
+)
+europe_file = None
+if universe_choice == "European listings (upload CSV/Excel)":
+    europe_file = st.file_uploader(
+        "European ticker directory",
+        type=["csv", "xlsx", "xls"],
+        key="europe_universe_upload",
+        help="Required column: Ticker (or Symbol). Optional: Company and Exchange.",
+    )
+    sample_col, load_col = st.columns([1, 1])
+    with sample_col:
+        st.download_button(
+            "Download European ticker examples",
+            EUROPE_SAMPLE.to_csv(index=False).encode("utf-8"),
+            file_name="european_ticker_examples.csv",
+            mime="text/csv",
+        )
+    with load_col:
+        load_universe_clicked = st.button("Load European directory", type="primary")
+else:
+    load_universe_clicked = st.button("Load selected universe", type="primary")
+
+universe_key = universe_choice
+if load_universe_clicked:
+    try:
+        with st.spinner("Loading current company listing directory..."):
+            if universe_choice == "S&P 500":
+                listing_data = load_sp500_universe()
+            elif universe_choice == "Nasdaq-listed companies":
+                listing_data = load_nasdaq_universe()
+            elif universe_choice == "S&P 500 + Nasdaq-listed companies":
+                listing_data = pd.concat(
+                    [load_sp500_universe(), load_nasdaq_universe()],
+                    ignore_index=True,
+                ).drop_duplicates("Ticker", keep="first").sort_values("Ticker")
+            elif europe_file is None:
+                raise UniverseLoadError("Upload a European listing CSV/Excel file first.")
+            else:
+                listing_data = load_europe_universe(europe_file)
+        st.session_state["market_universe_key"] = universe_key
+        st.session_state["market_listing_data"] = listing_data
+        st.session_state.pop("market_quotes", None)
+    except UniverseLoadError as exc:
+        st.error(str(exc))
+
+listing_data = st.session_state.get("market_listing_data")
+if st.session_state.get("market_universe_key") != universe_key:
+    listing_data = None
+
+if listing_data is not None:
+    st.success(f"Loaded {len(listing_data):,} symbols in this directory.")
+    search_text = st.text_input("Filter by ticker or company name")
+    searchable = listing_data.assign(
+        _search=listing_data["Ticker"].astype(str)
+        + " "
+        + listing_data["Company"].astype(str)
+        + " "
+        + listing_data["Exchange"].astype(str)
+    )
+    if search_text.strip():
+        matched = searchable.loc[
+            searchable["_search"].str.contains(
+                search_text.strip(), case=False, na=False, regex=False
+            )
+        ]
+    else:
+        matched = searchable
+    visible = matched.head(200)
+    st.caption(f"Showing {len(visible):,} of {len(matched):,} matches. Search to narrow the list.")
+    options = {
+        f"{row.Ticker} · {row.Company}": row.Ticker
+        for row in visible.itertuples(index=False)
+    }
+    selected_labels = st.multiselect(
+        "Choose companies to fetch",
+        options=list(options),
+        max_selections=MAX_QUOTE_TICKERS,
+        key=f"market_selection_{universe_choice}",
+    )
+    selected_tickers = tuple(options[label] for label in selected_labels)
+    quote_col, info_col = st.columns([1, 5])
+    with quote_col:
+        fetch_quotes_clicked = st.button(
+            "Fetch latest prices",
+            type="primary",
+            disabled=not selected_tickers,
+        )
+    with info_col:
+        st.caption("Use search to filter, select up to 50 symbols, then fetch prices.")
+
+    if fetch_quotes_clicked:
+        try:
+            with st.spinner("Fetching latest available prices from Yahoo Finance..."):
+                st.session_state["market_quotes"] = load_latest_quotes(selected_tickers)
+                st.session_state["market_quote_tickers"] = selected_tickers
+        except UniverseLoadError as exc:
+            st.error(str(exc))
+
+    quotes = st.session_state.get("market_quotes")
+    if quotes is not None:
+        prior_selection = st.session_state.get("market_quote_tickers", ())
+        if prior_selection != selected_tickers:
+            st.caption(
+                "Showing the previous query results. Select **Fetch latest prices** "
+                "to refresh for the current selection."
+            )
+        missing_quotes = sorted(set(prior_selection).difference(quotes.index))
+        if missing_quotes:
+            st.warning(
+                "Yahoo Finance returned no price for: " + ", ".join(missing_quotes)
+            )
+        st.dataframe(
+            quotes.style.format(
+                {
+                    "Latest Close": "{:,.3f}",
+                    "Previous Close": "{:,.3f}",
+                    "Change": "{:+,.3f}",
+                    "Change %": "{:+.2%}",
+                },
+                na_rep="—",
+            ),
+            use_container_width=True,
+        )
+        st.download_button(
+            "Download prices as CSV",
+            quotes.to_csv().encode("utf-8"),
+            file_name="latest_yahoo_prices.csv",
+            mime="text/csv",
+        )
+elif universe_choice == "European listings (upload CSV/Excel)":
+    st.info(
+        "Yahoo Finance does not provide a single stable, free, licensed directory "
+        "covering all European exchanges. Upload a ticker directory with Yahoo symbols "
+        "(for example ASML.AS, SAP.DE, SHEL.L, NESN.SW). The downloadable file is a "
+        "format example only, not a complete European listing."
+    )
+else:
+    st.info("Select **Load selected universe** to retrieve the latest public listing directory.")
