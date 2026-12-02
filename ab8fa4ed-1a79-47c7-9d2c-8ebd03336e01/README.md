@@ -28,20 +28,26 @@ pandas_datareader. Factor data is cached locally by Streamlit. Factor loadings
 are calculated only when factor data is available; core portfolio and CAPM
 analytics remain separate.
 
-The sidebar supports an editable ticker/weight table. Add tickers manually or
+The sidebar supports an editable ticker/weight text list, one `TICKER:weight`
+per line (for example `AAPL:0.25`). Add tickers manually or
 select them in the market explorer and choose **Add to portfolio**; this adds
 the selected names and sets the full holdings table to equal weights, which you
-can then edit. A populated holdings table takes precedence over an uploaded
+can then edit. A populated holdings list takes precedence over an uploaded
 portfolio file.
 
-## Trading 212 ETF benchmark list
+## Trading 212 instrument picker
 
 The official Trading 212 instrument endpoint requires API credentials and
 metadata scope, and is only available for Invest/Stocks ISA accounts. The
-dashboard uses it to list ETFs available to the authenticated account; price
-history and regressions are still retrieved from Yahoo Finance. Trading 212's
-instrument IDs do not always match Yahoo symbols, so the benchmark ticker is
-editable and should be checked before use.
+dashboard uses it to list stocks and ETFs available to the authenticated
+account. Search and select multiple instruments in the sidebar, then add them
+to the portfolio holdings list. The generated list uses equal weights as a
+starting point; edit the tickers/weights before analysis. Trading 212 instrument
+IDs do not always map directly to Yahoo symbols, so verify generated symbols.
+Yahoo Finance supplies historical prices for portfolio analytics. The documented
+Trading 212 public API does not expose a general historical-price/candle
+endpoint; current prices are available in its positions response for positions
+already held in the account, not for arbitrary hypothetical selections.
 
 In Streamlit Community Cloud, add credentials under **App settings → Secrets**.
 For local use, create `.streamlit/secrets.toml` (ignored by Git) with:
