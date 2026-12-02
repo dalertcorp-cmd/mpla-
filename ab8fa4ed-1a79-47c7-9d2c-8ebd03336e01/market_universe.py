@@ -48,8 +48,8 @@ class UniverseLoadError(ValueError):
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def load_trading212_etfs(api_key: str, api_secret: str) -> pd.DataFrame:
-    """Fetch the authenticated Trading 212 instrument catalog and keep ETFs only.
+def load_trading212_instruments(api_key: str, api_secret: str) -> pd.DataFrame:
+    """Fetch all instruments available to the authenticated Trading 212 account.
 
     The official endpoint requires metadata scope and is rate-limited to one
     request every 50 seconds. Cache results for ten minutes as recommended by
@@ -84,16 +84,14 @@ def load_trading212_etfs(api_key: str, api_secret: str) -> pd.DataFrame:
     required = {"ticker", "name", "type"}
     if not required.issubset(instruments.columns):
         raise UniverseLoadError("Trading 212 instrument response is missing expected fields.")
-    etfs = instruments.loc[
-        instruments["type"].astype(str).str.upper().eq("ETF")
-    ].copy()
-    if etfs.empty:
-        raise UniverseLoadError("The Trading 212 account returned no accessible ETFs.")
+    available = instruments.loc[instruments["ticker"].notna()].copy()
+    if available.empty:
+        raise UniverseLoadError("The Trading 212 account returned no accessible instruments.")
     for column in ("shortName", "isin", "currencyCode"):
-        if column not in etfs:
-            etfs[column] = ""
-    result = etfs.loc[
-        :, ["ticker", "name", "shortName", "isin", "currencyCode"]
+        if column not in available:
+            available[column] = ""
+    result = available.loc[
+        :, ["ticker", "name", "shortName", "isin", "currencyCode", "type"]
     ].rename(
         columns={
             "ticker": "Trading 212 ticker",
@@ -101,9 +99,14 @@ def load_trading212_etfs(api_key: str, api_secret: str) -> pd.DataFrame:
             "shortName": "Short name",
             "isin": "ISIN",
             "currencyCode": "Currency",
+            "type": "Type",
         }
     )
-    return result.drop_duplicates("Trading 212 ticker").sort_values("Name").reset_index(drop=True)
+    return (
+        result.drop_duplicates("Trading 212 ticker")
+        .sort_values(["Type", "Name"])
+        .reset_index(drop=True)
+    )
 
 
 def trading212_to_yahoo_symbol(ticker: str) -> str:
@@ -128,7 +131,8 @@ def trading212_to_yahoo_symbol(ticker: str) -> str:
         "BE": ".BR",
         "AT": ".VI",
     }
-    return f"{base}{yahoo_suffixes.get(region, '')}"
+    yahoo_base = base.replace(".", "-") if region == "US" else base
+    return f"{yahoo_base}{yahoo_suffixes.get(region, '')}"
 
 
 def _http_get(url: str) -> str:
