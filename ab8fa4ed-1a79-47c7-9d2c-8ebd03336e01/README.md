@@ -15,8 +15,8 @@ streamlit run app.py
 ```
 
 The default view uses reproducible synthetic data and does not require network
-access. For live analysis, upload a CSV/Excel file or enter ticker weights in the
-sidebar. Supported portfolio file schemas:
+access. For live analysis, use the Benchmark and Portfolio cards at the top of
+the dashboard, or upload a CSV/Excel file. Supported portfolio file schemas:
 
 - `Date` + `Portfolio_Return` (daily simple returns as decimals)
 - `Date` + `Portfolio_Value` (daily values; returns are derived)
@@ -28,21 +28,27 @@ pandas_datareader. Factor data is cached locally by Streamlit. Factor loadings
 are calculated only when factor data is available; core portfolio and CAPM
 analytics remain separate.
 
-Choose the **Portfolio source** in the sidebar. For a Trading 212 portfolio,
-load its instrument catalog, choose **Trading 212 basket**, search for stock or
-ETF names, and add instruments one at a time. Each holding has an editable Yahoo
-Finance symbol and weight; new additions start with equal weights. This basket
-is the variable-weight portfolio input to the analytics. Alternatively use
-**Manual Yahoo tickers** (one `TICKER:weight` per line) or upload a return/value
-file. The selected source determines which input is used.
+The dashboard inputs are two cards at the top: **Benchmark** and **Portfolio**.
+Choose any Yahoo ticker, an equity from a loaded public list, or a Trading 212
+ETF as the benchmark. The Portfolio card can build a weighted basket from Trading
+212 instruments or public equity lists, or use demo data, manual tickers, or an
+uploaded return series. For public lists, load the S&P 500/Nasdaq directories or
+upload FTSE All-World holdings in the **Public equity lists** section above the
+cards. FTSE files must include Yahoo-compatible symbols in a `Ticker`, `Symbol`,
+`Yahoo Ticker`, or `Yahoo Symbol` column; JSON may be a list of symbols or holding
+objects. The app displays the number of unique symbols loaded. Set each selected
+holding's Yahoo symbol and weight in the Portfolio card. A benchmark security can
+also be held in the portfolio; if its portfolio weight is 100%, the return series,
+growth curve, and standalone performance/risk metrics match the benchmark, while
+CAPM reports beta near 1 and alpha near 0.
 
 ## Trading 212 instrument picker
 
 The official Trading 212 instrument endpoint requires API credentials and
 metadata scope, and is only available for Invest/Stocks ISA accounts. The
 dashboard uses it to list stocks and ETFs available to the authenticated
-account. Search and add one or more instruments in the sidebar's Trading 212
-basket builder. Each instrument has its own editable weight and Yahoo ticker
+account. Search and add one or more instruments in the Portfolio card's
+Trading 212 basket builder. Each instrument has its own editable weight and Yahoo ticker
 mapping. Trading 212 instrument IDs do not always map directly to Yahoo symbols,
 so verify the suggested symbols.
 Yahoo Finance supplies historical prices for portfolio analytics. The documented
@@ -50,7 +56,7 @@ Trading 212 public API does not expose a general historical-price/candle
 endpoint; current prices are available in its positions response for positions
 already held in the account, not for arbitrary hypothetical selections.
 
-In Streamlit Community Cloud, add credentials under **App settings → Secrets**.
+In Streamlit Community Cloud, add credentials under **App settings â†’ Secrets**.
 For local use, create `.streamlit/secrets.toml` (ignored by Git) with:
 
 ```toml
@@ -65,11 +71,16 @@ https://docs.trading212.com/api/instruments/instruments.md.
 
 ## Live market explorer
 
-The app also loads the public S&P 500 constituent table and Nasdaq Trader's
-Nasdaq-listed symbol directory. Search the loaded directory, select up to 50
-tickers, and request their latest available daily Yahoo Finance prices. Yahoo's
-free data may be delayed or rate-limited; it is not an exchange-grade real-time
-feed.
+The app loads the public S&P 500 constituent table and Nasdaq Trader's
+Nasdaq-listed symbol directory. FTSE All-World holdings can be uploaded as a
+CSV, Excel, or JSON file and are then available in both the Benchmark and
+Portfolio selectors and the Live Market Explorer. The app uses the unique ticker
+count in the loaded file; holdings counts change over time and the uploaded list
+must provide Yahoo-compatible symbols.
+
+Search a loaded directory, select up to 50 tickers, and request their latest
+available daily Yahoo Finance prices. Yahoo's free data may be delayed or
+rate-limited; it is not an exchange-grade real-time feed.
 
 There is no single stable, free, licensed directory for every European exchange.
 For European listings, upload a CSV or Excel file with a `Ticker` (or `Symbol`)
