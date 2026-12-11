@@ -29,15 +29,16 @@ are calculated only when factor data is available; core portfolio and CAPM
 analytics remain separate.
 
 The dashboard inputs are two cards at the top: **Benchmark** and **Portfolio**.
-Choose any Yahoo ticker, an equity from a loaded public list, or a Trading 212
-ETF as the benchmark. The Portfolio card can build a weighted basket from Trading
-212 instruments or public equity lists, or use demo data, manual tickers, or an
-uploaded return series. For public lists, load the S&P 500/Nasdaq directories or
-upload FTSE All-World holdings in the **Public equity lists** section above the
-cards. FTSE files must include Yahoo-compatible symbols in a `Ticker`, `Symbol`,
-`Yahoo Ticker`, or `Yahoo Symbol` column; JSON may be a list of symbols or holding
-objects. The app displays the number of unique symbols loaded. Set each selected
-holding's Yahoo symbol and weight in the Portfolio card. A benchmark security can
+Choose any Yahoo ticker, an asset from any loaded universe, or a Trading 212 ETF
+as the benchmark. The Portfolio card's single searchable asset selector combines
+all loaded public listings and the Trading 212 catalog; labels show an asset's
+universe(s), type, ticker, and company. Load the S&P 500/Nasdaq directories or
+upload FTSE All-World holdings in **Public equity lists**. FTSE files must include
+Yahoo-compatible symbols in a `Ticker`, `Symbol`, `Yahoo Ticker`, or `Yahoo
+Symbol` column; JSON may be a list of symbols or holding objects. The app
+deduplicates symbols across universes. Add holdings and edit Yahoo symbol
+mappings and target weights in the Portfolio card. Adding new holdings preserves
+existing weights and initializes new positions at zero. A benchmark security can
 also be held in the portfolio; if its portfolio weight is 100%, the return series,
 growth curve, and standalone performance/risk metrics match the benchmark, while
 CAPM reports beta near 1 and alpha near 0.
@@ -45,18 +46,22 @@ CAPM reports beta near 1 and alpha near 0.
 ## Trading 212 instrument picker
 
 The official Trading 212 instrument endpoint requires API credentials and
-metadata scope, and is only available for Invest/Stocks ISA accounts. The
-dashboard uses it to list stocks and ETFs available to the authenticated
-account. Search and add one or more instruments in the Portfolio card's
-Trading 212 basket builder. Each instrument has its own editable weight and Yahoo ticker
-mapping. Trading 212 instrument IDs do not always map directly to Yahoo symbols,
-so verify the suggested symbols.
-Yahoo Finance supplies historical prices for portfolio analytics. The documented
-Trading 212 public API does not expose a general historical-price/candle
-endpoint; current prices are available in its positions response for positions
-already held in the account, not for arbitrary hypothetical selections.
+metadata scope, and is only available for Invest/Stocks ISA accounts. Use
+**Load / refresh Trading 212 instruments** to add its catalog to the unified asset
+selector. Trading 212 and Yahoo symbols do not always map directly, so verify
+editable Yahoo Finance symbols for selected assets.
 
-In Streamlit Community Cloud, add credentials under **App settings â†’ Secrets**.
+Yahoo Finance supplies historical prices and latest available daily bars.
+**Selected asset prices** requests quotes only for the selected portfolio assets
+and benchmark; use **Refresh prices now** or optionally enable 1-, 5-, or 15-minute
+refresh. Cached history is retained for 15 minutes. Yahoo data may be delayed or
+rate-limited and is not guaranteed real-time. Trading 212 current prices are
+available only for positions actually held in the account and require portfolio
+API scope; they overlay Yahoo's latest daily close when available. Unheld assets
+use Yahoo fallback. Errors and assets without a returned quote are surfaced in
+the panel.
+
+In Streamlit Community Cloud, add credentials under **App settings → Secrets**.
 For local use, create `.streamlit/secrets.toml` (ignored by Git) with:
 
 ```toml
