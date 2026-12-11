@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import date, timedelta
+from typing import TypedDict
 
 import numpy as np
 import pandas as pd
@@ -29,6 +30,7 @@ from config import (
 )
 from data_loader import (
     DataLoadError,
+    clear_price_series_cache,
     daily_risk_free_rate,
     load_benchmark_returns,
     load_fama_french_factors,
@@ -53,6 +55,7 @@ from market_universe import (
     load_nasdaq_universe,
     load_sp500_universe,
     load_ftse_all_world_universe,
+    load_trading212_positions,
     load_trading212_instruments,
     trading212_to_yahoo_symbol,
 )
@@ -64,6 +67,15 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="collapsed",
 )
+
+
+class _MarketAssetRecord(TypedDict):
+    ticker: str
+    company: str
+    universes: list[str]
+    types: list[str]
+    trading212_tickers: list[str]
+
 
 if "pending_manual_portfolio_holdings" in st.session_state:
     st.session_state["manual_portfolio_holdings"] = st.session_state.pop(
@@ -108,18 +120,304 @@ def _trading212_credentials() -> tuple[str, str] | None:
     return (api_key, api_secret) if api_key and api_secret else None
 
 
-def _public_equity_choices() -> dict[str, pd.DataFrame]:
-    """Return each loaded public list plus a deduplicated combined choice."""
-    loaded = st.session_state.get("public_equity_universes", {})
-    choices = dict(loaded)
-    if len(loaded) > 1:
-        choices["All loaded public equity lists"] = (
-            pd.concat(loaded.values(), ignore_index=True)
-            .drop_duplicates("Ticker", keep="first")
-            .sort_values("Ticker")
-            .reset_index(drop=True)
+def _mark_portfolio_source_explicit() -> None:
+    st.session_state["portfolio_source_explicit"] = True
+
+
+def _available_market_assets() -> pd.DataFrame:
+    """Combine loaded public directories and Trading 212 instruments by Yahoo symbol."""
+    assets: dict[str, _MarketAssetRecord] = {}
+
+    def add_asset(
+        ticker: str,
+        company: str,
+        universe: str,
+        asset_type: str,
+        trading212_ticker: str = "",
+    ) -> None:
+        symbol = ticker.strip().upper()
+        if not symbol:
+            return
+        asset = assets.setdefault(
+            symbol,
+            {
+                "ticker": symbol,
+                "company": company.strip() or symbol,
+                "universes": [],
+                "types": [],
+                "trading212_tickers": [],
+            },
         )
-    return choices
+        if universe not in asset["universes"]:
+            asset["universes"].append(universe)
+        if asset_type and asset_type not in asset["types"]:
+            asset["types"].append(asset_type)
+        if trading212_ticker and trading212_ticker not in asset["trading212_tickers"]:
+            asset["trading212_tickers"].append(trading212_ticker)
+
+    public_universes = st.session_state.get("public_equity_universes", {})
+    for universe, frame in public_universes.items():
+        if not {"Ticker", "Company"}.issubset(frame.columns):
+            continue
+        for row in frame.loc[:, ["Ticker", "Company"]].itertuples(index=False):
+            ticker = "" if pd.isna(row.Ticker) else str(row.Ticker).strip().upper()
+            company = "" if pd.isna(row.Company) else str(row.Company).strip()
+            add_asset(ticker, company, universe, "Equity")
+
+    instruments = st.session_state.get("trading212_instruments")
+    if instruments is not None:
+        required = ("Trading 212 ticker", "Name", "Type")
+        if set(required).issubset(instruments.columns):
+            for row in instruments.loc[:, list(required)].itertuples(index=False, name=None):
+                code, name, instrument_type = row
+                code = "" if pd.isna(code) else str(code).strip().upper()
+                if not code:
+                    continue
+                yahoo_symbol = st.session_state.get(
+                    f"portfolio_t212_yahoo_{code}",
+                    trading212_to_yahoo_symbol(code),
+                )
+                asset_type = str(instrument_type).strip().upper()
+                add_asset(
+                    str(yahoo_symbol),
+                    "" if pd.isna(name) else str(name).strip(),
+                    "Trading 212",
+                    asset_type,
+                    code,
+                )
+
+    records = []
+    for asset in assets.values():
+        records.append(
+            {
+                "Ticker": asset["ticker"],
+                "Company": asset["company"],
+                "Universe": " · ".join(asset["universes"]),
+                "Type": " · ".join(asset["types"]),
+                "Trading 212 tickers": tuple(asset["trading212_tickers"]),
+            }
+        )
+    return pd.DataFrame(
+        records,
+        columns=("Ticker", "Company", "Universe", "Type", "Trading 212 tickers"),
+    ).sort_values(["Universe", "Ticker"], ignore_index=True)
+
+
+def _migrate_legacy_market_holdings() -> None:
+    """Carry prior T212/public selections and target weights into the unified picker."""
+    if "portfolio_market_tickers" in st.session_state:
+        return
+    old_source = st.session_state.get("portfolio_source")
+    weights: dict[str, float] = {}
+    t212_codes_by_ticker: dict[str, list[str]] = {}
+
+    if old_source == "Public equity basket":
+        for ticker in st.session_state.get("portfolio_public_tickers", []):
+            yahoo_symbol = str(
+                st.session_state.get(f"portfolio_public_yahoo_{ticker}", ticker)
+            ).strip().upper()
+            if yahoo_symbol:
+                weights[yahoo_symbol] = weights.get(yahoo_symbol, 0.0) + float(
+                    st.session_state.get(f"portfolio_public_weight_{ticker}", 0.0)
+                )
+    elif old_source in {"Trading 212 holdings", "Trading 212 basket"}:
+        for code in st.session_state.get("portfolio_t212_codes", []):
+            yahoo_symbol = str(
+                st.session_state.get(
+                    f"portfolio_t212_yahoo_{code}",
+                    trading212_to_yahoo_symbol(code),
+                )
+            ).strip().upper()
+            if yahoo_symbol:
+                weights[yahoo_symbol] = weights.get(yahoo_symbol, 0.0) + float(
+                    st.session_state.get(f"portfolio_t212_weight_{code}", 0.0)
+                )
+                t212_codes_by_ticker.setdefault(yahoo_symbol, []).append(code)
+
+    selected = list(weights)
+    st.session_state["portfolio_market_tickers"] = selected
+    st.session_state["portfolio_market_t212_codes"] = t212_codes_by_ticker
+    for ticker, weight in weights.items():
+        st.session_state[f"portfolio_market_weight_{ticker}"] = weight
+        st.session_state[f"portfolio_market_yahoo_{ticker}"] = ticker
+
+
+def _render_selected_asset_prices(
+    tickers: list[str],
+    t212_codes_by_ticker: dict[str, list[str]],
+    credentials: tuple[str, str] | None,
+) -> None:
+    """Render a lazy, selected-only quote panel with optional fragment refresh."""
+    unique_tickers = tuple(dict.fromkeys(ticker.strip().upper() for ticker in tickers if ticker.strip()))
+    if not unique_tickers:
+        return
+
+    with st.expander("Selected asset prices", expanded=False):
+        refresh_interval = st.selectbox(
+            "Auto-refresh latest quotes",
+            (0, 60, 300, 900),
+            format_func=lambda seconds: (
+                "Off" if seconds == 0 else f"Every {seconds // 60} minute(s)"
+            ),
+            key="selected_asset_quote_interval",
+        )
+
+        @st.fragment(run_every=refresh_interval or None)
+        def render_quotes() -> None:
+            refresh_clicked = st.button(
+                "Refresh prices now",
+                key="refresh_selected_asset_prices",
+            )
+            signature = unique_tickers
+            if refresh_clicked:
+                clear_price_series_cache()
+                load_latest_quotes.clear()
+                load_trading212_positions.clear()
+                st.session_state["force_selected_quote_refresh"] = signature
+                st.rerun()
+
+            force_refresh = (
+                st.session_state.get("force_selected_quote_refresh") == signature
+            )
+            auto_refresh = refresh_interval > 0
+            if force_refresh or auto_refresh:
+                yahoo_tickers = unique_tickers[:MAX_QUOTE_TICKERS]
+                yahoo_quotes = pd.DataFrame()
+                yahoo_error = ""
+                try:
+                    yahoo_quotes = load_latest_quotes(yahoo_tickers)
+                except UniverseLoadError as exc:
+                    yahoo_error = str(exc)
+
+                t212_positions = pd.DataFrame()
+                t212_error = ""
+                if credentials and any(
+                    t212_codes_by_ticker.get(ticker) for ticker in unique_tickers
+                ):
+                    try:
+                        t212_positions = load_trading212_positions(*credentials)
+                    except UniverseLoadError as exc:
+                        t212_error = str(exc)
+
+                position_by_code = (
+                    t212_positions.set_index("Trading 212 ticker")
+                    if not t212_positions.empty
+                    else pd.DataFrame()
+                )
+                quote_rows = []
+                yahoo_index = yahoo_quotes.index if not yahoo_quotes.empty else ()
+                for ticker in unique_tickers[:MAX_QUOTE_TICKERS]:
+                    yahoo_row = (
+                        yahoo_quotes.loc[ticker]
+                        if ticker in yahoo_index
+                        else None
+                    )
+                    price = (
+                        float(yahoo_row["Latest Close"])
+                        if yahoo_row is not None
+                        else float("nan")
+                    )
+                    source = "Yahoo Finance · latest daily close"
+                    quote_date = (
+                        str(yahoo_row["Quote Date"])
+                        if yahoo_row is not None
+                        else "Unavailable"
+                    )
+                    for code in t212_codes_by_ticker.get(ticker, []):
+                        if code in position_by_code.index:
+                            position = position_by_code.loc[code]
+                            price = float(position["Current Price"])
+                            currency = str(position["Currency"]).strip()
+                            source = (
+                                f"Trading 212 · current position"
+                                + (f" ({currency})" if currency else "")
+                            )
+                            quote_date = "Live"
+                            break
+                    if pd.notna(price):
+                        quote_rows.append(
+                            {
+                                "Ticker": ticker,
+                                "Latest price": price,
+                                "Source": source,
+                                "Quote date": quote_date,
+                            }
+                        )
+                st.session_state["selected_asset_quotes"] = pd.DataFrame(quote_rows)
+                priced_tickers = {row["Ticker"] for row in quote_rows}
+                st.session_state["selected_asset_quotes_missing"] = [
+                    ticker
+                    for ticker in unique_tickers[:MAX_QUOTE_TICKERS]
+                    if ticker not in priced_tickers
+                ]
+                st.session_state["selected_asset_quotes_signature"] = signature
+                st.session_state["selected_asset_quotes_yahoo_error"] = yahoo_error
+                st.session_state["selected_asset_quotes_t212_error"] = t212_error
+                st.session_state["selected_asset_quotes_updated_at"] = pd.Timestamp.now()
+                if force_refresh:
+                    st.session_state["force_selected_quote_refresh"] = None
+
+            stored_signature = st.session_state.get(
+                "selected_asset_quotes_signature"
+            )
+            if stored_signature != unique_tickers:
+                st.info(
+                    "Prices are fetched only after you click **Refresh prices now** "
+                    "or enable auto-refresh."
+                )
+                return
+
+            quotes = st.session_state.get("selected_asset_quotes", pd.DataFrame())
+            yahoo_error = st.session_state.get(
+                "selected_asset_quotes_yahoo_error", ""
+            )
+            t212_error = st.session_state.get(
+                "selected_asset_quotes_t212_error", ""
+            )
+            missing_tickers = st.session_state.get(
+                "selected_asset_quotes_missing", []
+            )
+            if not quotes.empty:
+                st.dataframe(
+                    quotes.style.format({"Latest price": "{:,.4f}"}),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+                updated_at = st.session_state.get(
+                    "selected_asset_quotes_updated_at"
+                )
+                if updated_at is not None:
+                    st.caption(f"Last refreshed: {updated_at:%Y-%m-%d %H:%M:%S}")
+            else:
+                st.warning("No selected asset prices were returned by either provider.")
+            if missing_tickers:
+                st.warning(
+                    "No price was found for: " + ", ".join(missing_tickers[:10])
+                    + ("…" if len(missing_tickers) > 10 else "")
+                )
+            if yahoo_error:
+                st.warning(f"Yahoo Finance fallback unavailable: {yahoo_error}")
+            if t212_error:
+                st.warning(
+                    f"Trading 212 live prices unavailable; Yahoo results are used where available: {t212_error}"
+                )
+            if len(unique_tickers) > MAX_QUOTE_TICKERS:
+                st.caption(
+                    f"Showing at most {MAX_QUOTE_TICKERS} selected tickers per refresh. "
+                    "Historical portfolio prices are downloaded in batches."
+                )
+            if credentials:
+                st.caption(
+                    "Trading 212 current prices are available only for positions held "
+                    "in the account and require the API portfolio scope."
+                )
+            else:
+                st.caption(
+                    "Yahoo Finance supplies the latest available daily bars; these are "
+                    "not guaranteed real-time quotes."
+                )
+
+        render_quotes()
 
 
 def _load_inputs_sidebar_legacy(window: int):
@@ -207,6 +505,7 @@ def _load_inputs_sidebar_legacy(window: int):
                         key="t212_benchmark_etf",
                     )
                     selected_etf_code = benchmark_options[selected_etf_label]
+                    benchmark_t212_codes = [selected_etf_code]
                     benchmark = st.text_input(
                         "Yahoo symbol for selected benchmark",
                         value=trading212_to_yahoo_symbol(selected_etf_code),
@@ -428,27 +727,31 @@ def _load_inputs(window: int):
                     st.session_state[weight_key] = (
                         float(st.session_state.get(weight_key, 0.0)) / total
                     )
-    pending_public_remove = st.session_state.pop("pending_public_remove", None)
-    if pending_public_remove:
-        selected_tickers = st.session_state.get("portfolio_public_tickers", [])
-        if pending_public_remove in selected_tickers:
-            selected_tickers.remove(pending_public_remove)
-            st.session_state["portfolio_public_tickers"] = selected_tickers
+    pending_market_remove = st.session_state.pop("pending_market_remove", None)
+    if pending_market_remove:
+        selected_tickers = st.session_state.get("portfolio_market_tickers", [])
+        if pending_market_remove in selected_tickers:
+            selected_tickers.remove(pending_market_remove)
+            st.session_state["portfolio_market_tickers"] = selected_tickers
             st.session_state.pop(
-                f"portfolio_public_weight_{pending_public_remove}", None
+                f"portfolio_market_weight_{pending_market_remove}", None
             )
             st.session_state.pop(
-                f"portfolio_public_yahoo_{pending_public_remove}", None
+                f"portfolio_market_yahoo_{pending_market_remove}", None
             )
+            t212_codes = st.session_state.get("portfolio_market_t212_codes", {})
+            t212_codes.pop(pending_market_remove, None)
+            st.session_state["portfolio_market_t212_codes"] = t212_codes
 
     credentials = _trading212_credentials()
     t212_instruments = st.session_state.get("trading212_instruments")
     public_universes = st.session_state.get("public_equity_universes", {})
 
-    with st.expander("Public equity lists", expanded=False):
+    with st.expander("Load asset universes", expanded=True):
         st.caption(
             "Load S&P 500 and Nasdaq listings, or upload FTSE All-World holdings "
-            "with Yahoo-compatible ticker symbols."
+            "with Yahoo-compatible ticker symbols. Loaded sources are combined "
+            "automatically in the portfolio asset selector."
         )
         if st.button("Load S&P 500 and Nasdaq listings", key="load_public_equity_lists"):
             try:
@@ -456,6 +759,39 @@ def _load_inputs(window: int):
                     public_universes["S&P 500"] = load_sp500_universe()
                     public_universes["Nasdaq-listed equities"] = load_nasdaq_universe()
                     st.session_state["public_equity_universes"] = public_universes
+                    if (
+                        not st.session_state.get("portfolio_source_explicit", False)
+                        and st.session_state.get("portfolio_source")
+                        in (None, "Demo data", "All available market assets")
+                    ):
+                        st.session_state["portfolio_source"] = (
+                            "All available market assets"
+                        )
+                st.rerun()
+            except UniverseLoadError as exc:
+                st.error(str(exc))
+
+        if credentials is None:
+            st.caption(
+                "Trading 212 instruments require API credentials with metadata permission."
+            )
+        elif st.button(
+            "Load / refresh Trading 212 instruments",
+            key="load_t212_instruments",
+        ):
+            try:
+                with st.spinner("Loading your Trading 212 instrument catalog..."):
+                    st.session_state["trading212_instruments"] = (
+                        load_trading212_instruments(*credentials)
+                    )
+                    if (
+                        not st.session_state.get("portfolio_source_explicit", False)
+                        and st.session_state.get("portfolio_source")
+                        in (None, "Demo data", "All available market assets")
+                    ):
+                        st.session_state["portfolio_source"] = (
+                            "All available market assets"
+                        )
                 st.rerun()
             except UniverseLoadError as exc:
                 st.error(str(exc))
@@ -475,6 +811,14 @@ def _load_inputs(window: int):
                     load_ftse_all_world_universe(ftse_upload)
                 )
                 st.session_state["public_equity_universes"] = public_universes
+                if (
+                    not st.session_state.get("portfolio_source_explicit", False)
+                    and st.session_state.get("portfolio_source")
+                    in (None, "Demo data", "All available market assets")
+                ):
+                    st.session_state["portfolio_source"] = (
+                        "All available market assets"
+                    )
             except UniverseLoadError as exc:
                 public_universes.pop("FTSE All-World ETF holdings", None)
                 st.session_state["public_equity_universes"] = public_universes
@@ -496,6 +840,7 @@ def _load_inputs(window: int):
             st.info("No public equity lists are loaded yet.")
 
     benchmark = DEFAULT_BENCHMARK
+    benchmark_t212_codes: list[str] = []
     portfolio_source = "Demo data"
     portfolio_weights: dict[str, float] = {}
     upload = None
@@ -511,40 +856,45 @@ def _load_inputs(window: int):
                 "Benchmark source",
                 (
                     "Any Yahoo Finance ticker",
-                    "Public equity list",
+                    "Any loaded market asset",
                     "ETF from Trading 212",
                 ),
                 horizontal=True,
                 key="benchmark_source",
             )
-            if benchmark_source == "Public equity list":
-                public_choices = _public_equity_choices()
-                if not public_choices:
-                    st.info("Load a public equity list above to select a benchmark from it.")
-                else:
-                    public_source = st.selectbox(
-                        "Benchmark list",
-                        list(public_choices),
-                        key="benchmark_public_source",
+            if benchmark_source == "Any loaded market asset":
+                market_assets = _available_market_assets()
+                if market_assets.empty:
+                    st.info(
+                        "Load public listings or Trading 212 instruments above to select a benchmark."
                     )
-                    public_frame = public_choices[public_source]
-                    companies = public_frame.set_index("Ticker")["Company"].to_dict()
-                    public_tickers = public_frame["Ticker"].astype(str).tolist()
-                    if public_tickers:
-                        current_default = (
-                            public_tickers.index(DEFAULT_BENCHMARK)
-                            if DEFAULT_BENCHMARK in public_tickers
-                            else 0
+                else:
+                    market_labels = {
+                        row.Ticker: (
+                            f"{row.Universe} · {row.Type} · {row.Ticker} — {row.Company}"
                         )
-                        benchmark = st.selectbox(
-                            "Select benchmark equity",
-                            public_tickers,
-                            index=current_default,
-                            format_func=lambda ticker: f"{ticker} · {companies.get(ticker, ticker)}",
-                            key="benchmark_public_ticker",
+                        for row in market_assets.itertuples(index=False)
+                    }
+                    market_tickers = market_assets["Ticker"].astype(str).tolist()
+                    default_index = (
+                        market_tickers.index(DEFAULT_BENCHMARK)
+                        if DEFAULT_BENCHMARK in market_tickers
+                        else 0
+                    )
+                    benchmark = st.selectbox(
+                        "Select benchmark asset",
+                        market_tickers,
+                        index=default_index,
+                        format_func=lambda ticker: market_labels.get(ticker, ticker),
+                        key="benchmark_market_ticker",
+                    )
+                    selected_benchmark = market_assets.loc[
+                        market_assets["Ticker"].eq(benchmark)
+                    ]
+                    if not selected_benchmark.empty:
+                        benchmark_t212_codes = list(
+                            selected_benchmark.iloc[0]["Trading 212 tickers"]
                         )
-                    else:
-                        st.warning("The selected public equity list contains no tickers.")
             elif benchmark_source == "ETF from Trading 212" and t212_instruments is not None:
                 etfs = t212_instruments.loc[
                     t212_instruments["Type"].astype(str).str.upper().eq("ETF")
@@ -563,6 +913,7 @@ def _load_inputs(window: int):
                         key="benchmark_t212_etf",
                     )
                     etf_code = etf_options[etf_label]
+                    benchmark_t212_codes = [etf_code]
                     benchmark = st.text_input(
                         "Yahoo Finance symbol (verify)",
                         value=trading212_to_yahoo_symbol(etf_code),
@@ -586,17 +937,37 @@ def _load_inputs(window: int):
     with portfolio_card:
         with st.container(border=True):
             st.markdown("### Portfolio")
-            st.caption("Choose one or more stocks/ETFs and set each holding's weight.")
+            st.caption(
+                "Choose from every loaded public list and Trading 212 catalog; "
+                "assets show all universes where they appear."
+            )
+            _migrate_legacy_market_holdings()
             portfolio_sources = (
-                "Trading 212 holdings",
-                "Public equity basket",
+                "All available market assets",
                 "Demo data",
                 "Manual Yahoo tickers",
                 "Uploaded returns",
             )
-            if st.session_state.get("portfolio_source") not in portfolio_sources:
+            previous_source = st.session_state.get("portfolio_source")
+            if previous_source in {
+                "Trading 212 holdings",
+                "Trading 212 basket",
+                "Public equity basket",
+            }:
+                st.session_state["portfolio_source"] = "All available market assets"
+            elif previous_source not in portfolio_sources:
                 st.session_state["portfolio_source"] = (
-                    "Trading 212 holdings" if credentials else "Demo data"
+                    "All available market assets"
+                    if not _available_market_assets().empty
+                    else "Demo data"
+                )
+            elif (
+                previous_source == "Demo data"
+                and not st.session_state.get("portfolio_source_explicit", False)
+                and not _available_market_assets().empty
+            ):
+                st.session_state["portfolio_source"] = (
+                    "All available market assets"
                 )
             portfolio_source = st.selectbox(
                 "Portfolio",
@@ -605,218 +976,142 @@ def _load_inputs(window: int):
                     st.session_state["portfolio_source"]
                 ),
                 key="portfolio_source",
+                on_change=_mark_portfolio_source_explicit,
             )
             if portfolio_source == "Demo data":
                 st.caption(
                     "Demo mode uses a synthetic benchmark. The selected live benchmark "
-                    "is applied to Trading 212, manual-ticker, and uploaded-return portfolios."
+                        "is used for live-asset, manual-ticker, and uploaded-return portfolios."
                 )
 
-            if credentials is None and portfolio_source == "Trading 212 holdings":
-                st.info(
-                    "Trading 212 selection needs API credentials with metadata permission "
-                    "in Streamlit Secrets."
-                )
-            elif st.button(
-                "Load / refresh Trading 212 instruments",
-                key="load_t212_instruments",
-                disabled=portfolio_source != "Trading 212 holdings",
-            ):
-                try:
-                    with st.spinner("Loading your Trading 212 instrument list..."):
-                        st.session_state["trading212_instruments"] = (
-                            load_trading212_instruments(*credentials)
+            if portfolio_source == "All available market assets":
+                market_assets = _available_market_assets()
+                if market_assets.empty:
+                        st.info(
+                            "Load public listings above or Trading 212 instruments to populate the asset selector."
                         )
-                    st.rerun()
-                except UniverseLoadError as exc:
-                    st.error(str(exc))
-
-            t212_instruments = st.session_state.get("trading212_instruments")
-            if portfolio_source == "Trading 212 holdings":
-                if t212_instruments is None:
-                    st.info("Load the Trading 212 instruments to create your portfolio.")
                 else:
-                    available = t212_instruments.loc[
-                        t212_instruments["Type"].astype(str).str.upper().isin({"STOCK", "ETF"})
-                    ]
-                    search = st.text_input(
-                        "Search Trading 212 stocks and ETFs",
-                        key="t212_basket_search",
-                    ).strip()
-                    searchable = available.assign(
-                        _search=available["Name"].astype(str)
-                        + " "
-                        + available["Trading 212 ticker"].astype(str)
-                    )
-                    if search:
-                        searchable = searchable.loc[
-                            searchable["_search"].str.contains(
-                                search, case=False, na=False, regex=False
-                            )
-                        ]
-                    choices = searchable.head(500)
-                    options = {
-                        f"{row['Name']} · {row['Type']} · {row['Trading 212 ticker']}":
-                        row["Trading 212 ticker"]
-                        for _, row in choices.iterrows()
-                    }
-                    if options:
-                        selected_labels = st.multiselect(
-                            "Select holdings to add",
-                            list(options),
-                            key="t212_add_selection",
-                            max_selections=MAX_QUOTE_TICKERS,
+                        st.caption(
+                            f"{len(market_assets):,} unique assets from all loaded universes. "
+                            "Search by ticker, company, or universe."
+                        )
+                        search = st.text_input(
+                            "Search all loaded market assets",
+                            key="market_asset_search",
+                        ).strip()
+                        searchable = market_assets.copy()
+                        if search:
+                            searchable["_search"] = (
+                                searchable["Ticker"].astype(str)
+                                + " "
+                                + searchable["Company"].astype(str)
+                                + " "
+                                + searchable["Universe"].astype(str)
+                                + " "
+                                + searchable["Type"].astype(str)
+                        )
+                            searchable = searchable.loc[
+                                searchable["_search"].str.contains(
+                                    search, case=False, na=False, regex=False
+                                )
+                            ]
+                        market_labels = {
+                            row.Ticker: (
+                                f"{row.Universe} · {row.Type} · {row.Ticker} — {row.Company}"
+                        )
+                            for row in searchable.itertuples(index=False)
+                        }
+                        available_tickers = searchable["Ticker"].astype(str).tolist()
+                        selected_to_add = st.multiselect(
+                            "Choose portfolio assets",
+                            available_tickers,
+                            format_func=lambda ticker: market_labels.get(ticker, ticker),
+                            key="market_asset_add_selection",
                         )
                         if st.button(
-                            "Add selected holdings",
-                            disabled=not selected_labels,
-                            key="add_t212_holdings",
+                            "Add selected assets",
+                            disabled=not selected_to_add,
+                            key="add_market_assets",
                         ):
-                            selected_codes = st.session_state.get("portfolio_t212_codes", [])
-                            selected_codes.extend(
-                                code
-                                for code in (options[label] for label in selected_labels)
-                                if code not in selected_codes
+                            selected_tickers = st.session_state.get(
+                                "portfolio_market_tickers", []
                             )
-                            if selected_codes:
-                                equal_weight = 1.0 / len(selected_codes)
-                                for code in selected_codes:
+                            new_tickers = [
+                                ticker
+                                for ticker in selected_to_add
+                                if ticker not in selected_tickers
+                            ]
+                            if new_tickers:
+                                initial_weight = (
+                                    1.0 / len(new_tickers)
+                                    if not selected_tickers
+                                    else 0.0
+                                )
+                                t212_codes = st.session_state.get(
+                                    "portfolio_market_t212_codes", {}
+                                )
+                                for ticker in new_tickers:
+                                    selected_tickers.append(ticker)
                                     st.session_state.setdefault(
-                                        f"portfolio_t212_yahoo_{code}",
-                                        trading212_to_yahoo_symbol(code),
+                                        f"portfolio_market_weight_{ticker}",
+                                        initial_weight,
                                     )
-                                    st.session_state[f"portfolio_t212_weight_{code}"] = equal_weight
-                            st.session_state["portfolio_t212_codes"] = selected_codes
-                            st.rerun()
-                    else:
-                        st.info("No instruments match this search.")
+                                    st.session_state.setdefault(
+                                        f"portfolio_market_yahoo_{ticker}",
+                                        ticker,
+                                    )
+                                    asset_row = market_assets.loc[
+                                        market_assets["Ticker"].eq(ticker)
+                                    ]
+                                    if not asset_row.empty:
+                                        codes = list(
+                                            asset_row.iloc[0]["Trading 212 tickers"]
+                                        )
+                                        if codes:
+                                            t212_codes[ticker] = codes
+                                st.session_state["portfolio_market_tickers"] = (
+                                    selected_tickers
+                                )
+                                st.session_state["portfolio_market_t212_codes"] = (
+                                    t212_codes
+                                )
+                                st.rerun()
 
-                    selected_codes = st.session_state.get("portfolio_t212_codes", [])
-                    if not selected_codes:
-                        st.info("Add at least one instrument to create a portfolio.")
-                    for code in selected_codes:
-                        instrument = t212_instruments.loc[
-                            t212_instruments["Trading 212 ticker"].eq(code)
-                        ]
-                        name = instrument.iloc[0]["Name"] if not instrument.empty else code
-                        with st.container(border=True):
-                            st.markdown(f"**{name}** · `{code}`")
-                            symbol_key = f"portfolio_t212_yahoo_{code}"
-                            weight_key = f"portfolio_t212_weight_{code}"
-                            st.session_state.setdefault(
-                                symbol_key, trading212_to_yahoo_symbol(code)
-                            )
-                            st.session_state.setdefault(
-                                weight_key, 1.0 / max(1, len(selected_codes))
-                            )
-                            symbol_col, weight_col, remove_col = st.columns([2, 1, 0.7])
-                            with symbol_col:
-                                symbol = st.text_input(
-                                    "Yahoo Finance symbol",
-                                    key=symbol_key,
-                                    help="Check symbol mapping; Yahoo provides the historical prices.",
-                                ).strip().upper()
-                            with weight_col:
-                                weight = st.number_input(
-                                    "Weight",
-                                    min_value=-2.0,
-                                    max_value=2.0,
-                                    step=0.01,
-                                    format="%.4f",
-                                    key=weight_key,
-                                )
-                            with remove_col:
-                                if st.button("Remove", key=f"remove_t212_{code}"):
-                                    st.session_state["pending_t212_remove"] = code
-                                    st.rerun()
-                            if symbol:
-                                portfolio_weights[symbol] = (
-                                    portfolio_weights.get(symbol, 0.0) + float(weight)
-                                )
-                    if portfolio_weights:
-                        st.caption(
-                            f"Portfolio weights total {sum(portfolio_weights.values()):.2%}. "
-                            "Weights are used as entered."
+                        selected_tickers = st.session_state.get(
+                            "portfolio_market_tickers", []
                         )
-            elif portfolio_source == "Public equity basket":
-                public_choices = _public_equity_choices()
-                if not public_choices:
-                    st.info("Load a public equity list above to choose portfolio assets.")
-                else:
-                    public_source = st.selectbox(
-                        "Portfolio list",
-                        list(public_choices),
-                        key="portfolio_public_source",
-                    )
-                    public_frame = public_choices[public_source]
-                    search = st.text_input(
-                        "Search public equities",
-                        key="portfolio_public_search",
-                    ).strip()
-                    searchable = public_frame.copy()
-                    if search:
-                        matched_mask = (
-                            searchable["Ticker"].astype(str)
-                            + " "
-                            + searchable["Company"].astype(str)
-                        ).str.contains(search, case=False, na=False, regex=False)
-                        searchable = searchable.loc[matched_mask]
-                    companies = searchable.set_index("Ticker")["Company"].to_dict()
-                    public_tickers = searchable["Ticker"].astype(str).tolist()
-                    selected_tickers = st.multiselect(
-                        "Choose portfolio assets",
-                        public_tickers,
-                        format_func=lambda ticker: f"{ticker} · {companies.get(ticker, ticker)}",
-                        key="portfolio_public_add_selection",
-                    )
-                    if st.button(
-                        "Add selected public equities",
-                        disabled=not selected_tickers,
-                        key="add_public_holdings",
-                    ):
-                        selected_codes = st.session_state.get("portfolio_public_tickers", [])
-                        selected_codes.extend(
-                            ticker
-                            for ticker in selected_tickers
-                            if ticker not in selected_codes
+                        if not selected_tickers:
+                            st.info("Add one or more assets to build a live portfolio.")
+                        for ticker in selected_tickers:
+                            asset_row = market_assets.loc[
+                                market_assets["Ticker"].eq(ticker)
+                            ]
+                            if asset_row.empty:
+                                company = ticker
+                                universe = "Previously selected asset"
+                                asset_type = "Equity"
+                            else:
+                                selected_asset = asset_row.iloc[0]
+                                company = selected_asset["Company"]
+                                universe = selected_asset["Universe"]
+                                asset_type = selected_asset["Type"]
+                            st.markdown(
+                                f"**{company}** · `{ticker}` · {universe} · {asset_type}"
                         )
-                        if selected_codes:
-                            equal_weight = 1.0 / len(selected_codes)
-                            for ticker in selected_codes:
-                                st.session_state[
-                                    f"portfolio_public_weight_{ticker}"
-                                ] = equal_weight
-                                st.session_state.setdefault(
-                                    f"portfolio_public_yahoo_{ticker}",
-                                    ticker,
-                                )
-                        st.session_state["portfolio_public_tickers"] = selected_codes
-                        st.rerun()
-
-                    selected_codes = st.session_state.get("portfolio_public_tickers", [])
-                    if not selected_codes:
-                        st.info("Search and add one or more symbols from the selected list.")
-                    for ticker in selected_codes:
-                        matches = public_frame.loc[public_frame["Ticker"].eq(ticker)]
-                        company = matches.iloc[0]["Company"] if not matches.empty else ticker
-                        with st.container(border=True):
-                            st.markdown(f"**{company}** · `{ticker}`")
-                            symbol_key = f"portfolio_public_yahoo_{ticker}"
-                            weight_key = f"portfolio_public_weight_{ticker}"
+                            symbol_key = f"portfolio_market_yahoo_{ticker}"
+                            weight_key = f"portfolio_market_weight_{ticker}"
                             st.session_state.setdefault(symbol_key, ticker)
-                            st.session_state.setdefault(
-                                weight_key, 1.0 / max(1, len(selected_codes))
-                            )
+                            st.session_state.setdefault(weight_key, 0.0)
                             symbol_col, weight_col, remove_col = st.columns([2, 1, 0.7])
                             with symbol_col:
                                 symbol = st.text_input(
                                     "Yahoo Finance symbol",
                                     key=symbol_key,
-                                    help="Public list symbols should be Yahoo-compatible; edit if needed.",
+                                    help="Verify mappings for non-US instruments.",
                                 ).strip().upper()
                             with weight_col:
                                 weight = st.number_input(
-                                    "Weight",
+                                    "Target weight",
                                     min_value=-2.0,
                                     max_value=2.0,
                                     step=0.01,
@@ -824,17 +1119,17 @@ def _load_inputs(window: int):
                                     key=weight_key,
                                 )
                             with remove_col:
-                                if st.button("Remove", key=f"remove_public_{ticker}"):
-                                    st.session_state["pending_public_remove"] = ticker
+                                if st.button("Remove", key=f"remove_market_{ticker}"):
+                                    st.session_state["pending_market_remove"] = ticker
                                     st.rerun()
                             if symbol:
                                 portfolio_weights[symbol] = (
                                     portfolio_weights.get(symbol, 0.0) + float(weight)
                                 )
-                    if portfolio_weights:
-                        st.caption(
-                            f"Portfolio weights total {sum(portfolio_weights.values()):.2%}. "
-                            "Weights are used as entered."
+                        if portfolio_weights:
+                            st.caption(
+                                f"Target weights total {sum(portfolio_weights.values()):.2%}. "
+                                "Adding assets preserves existing weights; new assets start at 0%."
                         )
             elif portfolio_source == "Manual Yahoo tickers":
                 manual_text = st.text_area(
@@ -876,11 +1171,8 @@ def _load_inputs(window: int):
             True,
             True,
         )
-    if portfolio_source == "Trading 212 holdings" and not portfolio_weights:
-        st.info("Add at least one Trading 212 instrument to see live portfolio analytics.")
-        st.stop()
-    if portfolio_source == "Public equity basket" and not portfolio_weights:
-        st.info("Add at least one public-list equity to see live portfolio analytics.")
+    if portfolio_source == "All available market assets" and not portfolio_weights:
+        st.info("Add at least one market asset to see live portfolio analytics.")
         st.stop()
     if portfolio_source == "Manual Yahoo tickers" and not portfolio_weights:
         st.info("Enter at least one ticker and weight.")
@@ -890,6 +1182,26 @@ def _load_inputs(window: int):
     if portfolio_weights and not any(weight != 0 for weight in portfolio_weights.values()):
         st.error("At least one portfolio weight must be non-zero.")
         st.stop()
+
+    if portfolio_source != "Demo data":
+        t212_codes_by_symbol = {}
+        for ticker in st.session_state.get("portfolio_market_tickers", []):
+            symbol = str(
+                st.session_state.get(f"portfolio_market_yahoo_{ticker}", ticker)
+            ).strip().upper()
+            codes = st.session_state.get(
+                "portfolio_market_t212_codes", {}
+            ).get(ticker, [])
+            if symbol and codes:
+                t212_codes_by_symbol[symbol] = list(codes)
+        if benchmark and benchmark_t212_codes:
+            t212_codes_by_symbol[benchmark] = benchmark_t212_codes
+        selected_price_tickers = [benchmark, *portfolio_weights]
+        _render_selected_asset_prices(
+            selected_price_tickers,
+            t212_codes_by_symbol,
+            credentials,
+        )
 
     try:
         if portfolio_weights:
