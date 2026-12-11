@@ -15,13 +15,18 @@ import pandas as pd
 import requests
 import streamlit as st
 
-from config import CACHE_TTL_SECONDS
+from config import (
+    CACHE_TTL_SECONDS,
+    LATEST_QUOTE_CACHE_TTL_SECONDS,
+    TRADING212_POSITIONS_CACHE_TTL_SECONDS,
+)
 
 NASDAQ_DIRECTORY_URL = "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt"
 SP500_DIRECTORY_URL = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
 TRADING212_INSTRUMENTS_URL = (
     "https://live.trading212.com/api/v0/equity/metadata/instruments"
 )
+TRADING212_POSITIONS_URL = "https://live.trading212.com/api/v0/equity/positions"
 MAX_QUOTE_TICKERS = 50
 
 EUROPE_SAMPLE = pd.DataFrame(
@@ -108,6 +113,84 @@ def load_trading212_instruments(api_key: str, api_secret: str) -> pd.DataFrame:
         .sort_values(["Type", "Name"])
         .reset_index(drop=True)
     )
+
+
+@st.cache_data(ttl=TRADING212_POSITIONS_CACHE_TTL_SECONDS, show_spinner=False)
+def load_trading212_positions(api_key: str, api_secret: str) -> pd.DataFrame:
+    """Fetch current prices only for positions held in the authenticated account.
+
+    The API positions endpoint requires portfolio permission. Instruments not
+    held in the account are priced by Yahoo Finance instead.
+    """
+    try:
+        response = requests.get(
+            TRADING212_POSITIONS_URL,
+            auth=(api_key, api_secret),
+            timeout=15,
+        )
+    except requests.RequestException as exc:
+        raise UniverseLoadError(f"Trading 212 positions request failed: {exc}") from exc
+    if response.status_code == 401:
+        raise UniverseLoadError("Trading 212 rejected the API credentials (HTTP 401).")
+    if response.status_code == 403:
+        raise UniverseLoadError(
+            "Trading 212 denied access. Enable the portfolio scope to read live position prices."
+        )
+    if response.status_code == 429:
+        raise UniverseLoadError(
+            "Trading 212 position rate limit reached. Try again in a few seconds."
+        )
+    try:
+        response.raise_for_status()
+        payload = response.json()
+    except (requests.RequestException, ValueError) as exc:
+        raise UniverseLoadError(f"Could not read Trading 212 positions: {exc}") from exc
+    if not isinstance(payload, list):
+        raise UniverseLoadError("Trading 212 returned an unexpected positions response.")
+    if not payload:
+        return pd.DataFrame(
+            columns=(
+                "Trading 212 ticker",
+                "Name",
+                "Currency",
+                "Current Price",
+                "Quantity",
+            )
+        )
+
+    positions = pd.DataFrame(payload)
+    if "instrument" not in positions.columns:
+        raise UniverseLoadError("Trading 212 positions are missing instrument details.")
+    required_fields = {"currentPrice", "quantity"}
+    missing_fields = sorted(required_fields.difference(positions.columns))
+    if missing_fields:
+        raise UniverseLoadError(
+            "Trading 212 positions are missing expected fields: "
+            + ", ".join(missing_fields)
+            + "."
+        )
+    instruments = positions["instrument"].apply(
+        lambda value: value if isinstance(value, dict) else {}
+    )
+    result = pd.DataFrame(
+        {
+            "Trading 212 ticker": instruments.apply(
+                lambda instrument: str(instrument.get("ticker", "")).strip().upper()
+            ),
+            "Name": instruments.apply(lambda instrument: instrument.get("name", "")),
+            "Currency": instruments.apply(
+                lambda instrument: instrument.get("currency", "")
+            ),
+            "Current Price": pd.to_numeric(
+                positions.get("currentPrice"), errors="coerce"
+            ),
+            "Quantity": pd.to_numeric(positions.get("quantity"), errors="coerce"),
+        }
+    )
+    result = result.loc[
+        result["Trading 212 ticker"].ne("") & result["Current Price"].notna()
+    ]
+    return result.drop_duplicates("Trading 212 ticker").reset_index(drop=True)
 
 
 def trading212_to_yahoo_symbol(ticker: str) -> str:
@@ -322,7 +405,7 @@ def _close_prices(downloaded: pd.DataFrame, tickers: tuple[str, ...]) -> pd.Data
     return prices
 
 
-@st.cache_data(ttl=60, show_spinner=False)
+@st.cache_data(ttl=LATEST_QUOTE_CACHE_TTL_SECONDS, show_spinner=False)
 def load_latest_quotes(tickers: tuple[str, ...]) -> pd.DataFrame:
     """Return each ticker's latest daily close, prior close, and daily change.
 
