@@ -33,7 +33,7 @@ Choose any Yahoo ticker, an asset from any loaded universe, or a Trading 212 ETF
 as the benchmark. The Portfolio card's single searchable asset selector combines
 all loaded public listings and the Trading 212 catalog; labels show an asset's
 universe(s), type, ticker, and company. Load the S&P 500/Nasdaq directories or
-upload FTSE All-World holdings in **Public equity lists**. FTSE files must include
+upload FTSE All-World holdings in **Load asset universes**. FTSE files must include
 Yahoo-compatible symbols in a `Ticker`, `Symbol`, `Yahoo Ticker`, or `Yahoo
 Symbol` column; JSON may be a list of symbols or holding objects. The app
 deduplicates symbols across universes. Add holdings and edit Yahoo symbol
