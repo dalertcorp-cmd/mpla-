@@ -8,6 +8,7 @@ there is no single stable, free, licensed directory for every European exchange.
 
 from __future__ import annotations
 
+import json
 from io import StringIO
 
 import pandas as pd
@@ -224,6 +225,74 @@ def load_europe_universe(uploaded_file) -> pd.DataFrame:
     if result.empty:
         raise UniverseLoadError("No tickers were found in the European listings file.")
     return result.drop_duplicates("Ticker").sort_values("Ticker").reset_index(drop=True)
+
+
+def load_ftse_all_world_universe(uploaded_file) -> pd.DataFrame:
+    """Normalize an uploaded FTSE All-World holdings file to Yahoo ticker rows.
+
+    The holdings directory must contain Yahoo-compatible symbols in a Ticker,
+    Symbol, or Yahoo Ticker column. Vanguard holdings files that contain only
+    ISIN/SEDOL identifiers need a symbol-mapping step before they can be used
+    for historical price downloads.
+    """
+    filename = str(getattr(uploaded_file, "name", "")).lower()
+    try:
+        if filename.endswith(".json"):
+            payload = json.loads(uploaded_file.getvalue().decode("utf-8-sig"))
+            if isinstance(payload, dict):
+                payload = payload.get("holdings", payload.get("data", payload))
+            if isinstance(payload, list) and payload and all(
+                isinstance(item, str) for item in payload
+            ):
+                listing = pd.DataFrame({"Ticker": payload})
+            else:
+                listing = pd.DataFrame(payload)
+        elif filename.endswith(".csv"):
+            listing = pd.read_csv(uploaded_file)
+        else:
+            listing = pd.read_excel(uploaded_file)
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, OSError, pd.errors.ParserError) as exc:
+        raise UniverseLoadError(f"Could not read the FTSE All-World holdings file: {exc}") from exc
+
+    if listing.empty:
+        raise UniverseLoadError("The FTSE All-World holdings file contains no holdings.")
+    listing.columns = [str(column).strip() for column in listing.columns]
+    normalized_columns = {str(column).strip().casefold(): column for column in listing.columns}
+    ticker_column = next(
+        (
+            normalized_columns[name]
+            for name in ("ticker", "symbol", "yahoo ticker", "yahoo symbol")
+            if name in normalized_columns
+        ),
+        None,
+    )
+    if ticker_column is None:
+        raise UniverseLoadError(
+            "FTSE holdings need Yahoo-compatible symbols in a Ticker, Symbol, "
+            "Yahoo Ticker, or Yahoo Symbol column."
+        )
+    company_column = next(
+        (
+            normalized_columns[name]
+            for name in ("company", "name", "security", "company name")
+            if name in normalized_columns
+        ),
+        None,
+    )
+    result = pd.DataFrame()
+    result["Ticker"] = listing[ticker_column].astype("string").str.strip().str.upper()
+    result["Company"] = (
+        listing[company_column].astype("string").str.strip()
+        if company_column is not None
+        else result["Ticker"]
+    )
+    result["Exchange"] = "FTSE All-World"
+    result = result.dropna(subset=["Ticker"])
+    result = result.loc[result["Ticker"].ne("")]
+    result = result.drop_duplicates("Ticker").sort_values("Ticker").reset_index(drop=True)
+    if result.empty:
+        raise UniverseLoadError("No valid ticker symbols were found in the FTSE holdings file.")
+    return result
 
 
 def _close_prices(downloaded: pd.DataFrame, tickers: tuple[str, ...]) -> pd.DataFrame:
